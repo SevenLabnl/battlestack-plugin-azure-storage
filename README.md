@@ -15,8 +15,8 @@ different backend.
 | npm package | `@sevenlabnl/battlestack-plugin-azure-storage` |
 | Feature | `nuxt4:azure-storage` |
 | Templates | `nuxt4-fullstack`, `nuxt4-ai` (optional, off by default) |
-| Requires | battlestack CLI 1.3 or newer, the `nuxt4:auth` and `nuxt4:database` features |
-| Replaces | `nuxt4:storage` (the two cannot be installed together) |
+| Requires | battlestack CLI 1.3 or newer (1.7 to switch from `nuxt4:storage`), the `nuxt4:auth` and `nuxt4:database` features |
+| Replaces | `nuxt4:storage` (the two cannot be installed together; [switching](#a-project-that-already-uses-nuxt4storage)) |
 
 **Contents**
 
@@ -78,12 +78,100 @@ also gets its own `docs/azure-storage.md` straight away.
 
 ### A project that already uses `nuxt4:storage`
 
-The feature refuses to install next to `nuxt4:storage`, because both own the same routes,
-table and profile page. battlestack (checked up to 1.6) cannot remove `nuxt4:storage`
-either: `battlestack remove nuxt4:storage` stops with *Cannot remove: files shared with other
-features*, because `app/pages/dashboard/profile.vue` also belongs to
-`nuxt4:dashboard-shell`. There is no supported switch for such a project yet. Start
-from a project scaffolded with `--disable nuxt4:storage`.
+The two features cannot be installed together, because both own the same routes, table
+and profile page. Switching means removing `nuxt4:storage`, adding this feature and
+copying the stored files to Azure. The database needs no migration: the `files` table
+and `users.avatar_key` stay as they are, and the object keys `nuxt4:storage` writes are
+valid blob names.
+
+This needs battlestack 1.7 or newer (`battlestack --version`). Older versions refuse
+`battlestack remove nuxt4:storage`, because the profile page is shared with
+`nuxt4:dashboard-shell`.
+
+**1. Set up Azure** as described in [Setting up Azure](#setting-up-azure). The person
+who copies the files needs *Storage Blob Data Contributor* on the container and
+*Storage Blob Delegator* on the storage account for the duration of the copy.
+
+**2. Copy the files** with [rclone](https://rclone.org) while the app still runs on S3.
+The source is the bucket from the app's `NUXT_S3_*` settings. The destination is a
+container-scoped user delegation SAS, so no storage account key is involved and the
+access ends when the SAS expires:
+
+```sh
+# Source: the app's NUXT_S3_ENDPOINT, NUXT_S3_REGION, keys and NUXT_S3_BUCKET.
+export RCLONE_CONFIG_S3SRC_TYPE=s3
+export RCLONE_CONFIG_S3SRC_PROVIDER=Scaleway        # AWS, Minio, Other, ... (rclone help backend s3)
+export RCLONE_CONFIG_S3SRC_ENDPOINT=https://s3.nl-ams.scw.cloud
+export RCLONE_CONFIG_S3SRC_REGION=nl-ams
+export RCLONE_CONFIG_S3SRC_ACCESS_KEY_ID=...
+export RCLONE_CONFIG_S3SRC_SECRET_ACCESS_KEY=...
+# export RCLONE_CONFIG_S3SRC_FORCE_PATH_STYLE=true  # RustFS, MinIO
+S3_BUCKET=my-bucket
+
+# Destination: valid for two hours. On macOS: date -u -v+2H +%Y-%m-%dT%H:%MZ
+SAS=$(az storage container generate-sas --account-name "$ACCOUNT" --name "$CONTAINER" \
+  --as-user --auth-mode login --permissions racwl --https-only \
+  --expiry "$(date -u -d '+2 hours' +%Y-%m-%dT%H:%MZ)" -o tsv)
+export RCLONE_CONFIG_AZDST_TYPE=azureblob
+export RCLONE_CONFIG_AZDST_SAS_URL="https://$ACCOUNT.blob.core.windows.net/$CONTAINER?$SAS"
+
+rclone copy "s3src:$S3_BUCKET" "azdst:$CONTAINER" --checksum --progress
+```
+
+rclone keeps each object's key and `Content-Type`. Running the copy again transfers
+only what is new or changed.
+
+**3. Switch the project**, on a clean working tree:
+
+```sh
+battlestack pull                         # start from an up-to-date project
+battlestack remove nuxt4:storage
+battlestack add nuxt4:azure-storage
+pnpm db:generate                         # expect "No schema changes"
+```
+
+`remove` gives `app/pages/dashboard/profile.vue` back to `nuxt4:dashboard-shell`, and
+`add` writes this feature's version. If you edited the profile page, `remove` merges
+your edits or stages the file in `.battlestack/pull/` with exit code 2: resolve it as
+after a `battlestack pull`.
+
+Two things stay behind for you to remove: the `rustfs` service and its volume in
+`docker-compose.yml`, and the `NUXT_S3_*` and `S3_*` keys in `.env` (`remove` lists
+them). After removing the service, `docker compose up -d --remove-orphans` stops the
+local RustFS container. Set the `NUXT_AZURE_STORAGE_*` variables from [Configuration](#configuration) in
+each environment.
+
+**4. Deploy, then copy again and verify.** The second copy picks up files uploaded
+between the first copy and the deploy. Until it has run, those files cannot be
+downloaded. Generate a new SAS first if the old one has expired.
+
+```sh
+rclone copy "s3src:$S3_BUCKET" "azdst:$CONTAINER" --checksum --progress
+rclone check "s3src:$S3_BUCKET" "azdst:$CONTAINER" --one-way --download   # expect "0 differences found"
+```
+
+**5. Update the database.** `files.bucket` still holds the S3 bucket name. Only
+`?mode=public` download links read it, but update it so the rows describe where the
+files are now:
+
+```sql
+UPDATE files SET bucket = 'my-app' WHERE bucket = 'my-bucket';   -- container, S3 bucket
+
+-- Expect no rows. A key listed here was not written by nuxt4:storage, and this
+-- plugin refuses to serve it.
+SELECT key FROM files
+WHERE key !~ '^[a-z0-9-]{1,32}/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f]{32}(\.[a-z0-9]{1,8})?$'
+UNION ALL
+SELECT avatar_key FROM users
+WHERE avatar_key !~ '^[a-z0-9-]{1,32}/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f]{32}(\.[a-z0-9]{1,8})?$';
+```
+
+`files.etag` keeps the S3 ETag of each copied file. Nothing in the app compares it with
+the blob's ETag.
+
+Keep the S3 bucket until the app has run on Azure for a while. Switching back works the
+same way: `battlestack remove nuxt4:azure-storage`, `battlestack add nuxt4:storage`, and
+an rclone copy in the other direction.
 
 ## What it adds to a project
 
@@ -471,10 +559,9 @@ Look for these messages in the app's log.
 
 ## Known limitations
 
-- Switching a project from `nuxt4:storage` is not supported yet; see
-  [above](#a-project-that-already-uses-nuxt4storage). For the same reason,
-  `battlestack remove nuxt4:azure-storage` is refused: `profile.vue` is shared with
-  `nuxt4:dashboard-shell`.
+- battlestack 1.6 and older cannot remove `nuxt4:storage` or this feature, because
+  `profile.vue` is shared with `nuxt4:dashboard-shell`. Switching needs 1.7; see
+  [above](#a-project-that-already-uses-nuxt4storage).
 - `battlestack describe` and battlestack's Docker summary list only the services of
   battlestack's own features, so they do not show Azurite.
 - The managed identity path cannot run against Azurite, which only supports shared

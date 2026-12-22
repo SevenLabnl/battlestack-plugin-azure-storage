@@ -141,6 +141,10 @@ describe('azureStorageFeature', () => {
         expect(env.NUXT_AZURE_STORAGE_CONTAINER?.value).toBe('my-demo-app')
     })
 
+    it('provides nuxt4:storage, so nuxt4:database keeps users.avatarKey', () => {
+        expect((azureStorageFeature as { provides?: string[] }).provides).toEqual(['nuxt4:storage'])
+    })
+
     it('collectDeps adds the Azure SDKs', () => {
         expect(azureStorageFeature.collectDeps!(ctx([]))?.prod).toEqual(['@azure/storage-blob', '@azure/identity'])
     })
