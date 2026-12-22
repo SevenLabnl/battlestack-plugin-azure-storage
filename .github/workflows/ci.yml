@@ -208,3 +208,138 @@ jobs:
             cat add.log; echo "::error::add succeeded next to nuxt4:storage"; exit 1
           fi
           grep -q 'cannot be installed next to nuxt4:storage' add.log || { cat add.log; exit 1; }
+
+  # README "A project that already uses nuxt4:storage", end to end: files uploaded on S3
+  # (RustFS) are copied by rclone to Azurite and served by this feature after the switch.
+  switch-from-s3:
+    name: Switch a project from nuxt4:storage, with its files
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BATTLESTACK_PLUGINS: ${{ github.workspace }}
+      APP_DIR: ${{ github.workspace }}/../scaffold/switch-app
+      TEST_BASE_URL: http://localhost:3000
+      SWITCH_STATE: ${{ github.workspace }}/../scaffold/switch-state.json
+      RCLONE_IMAGE: rclone/rclone:1.71.2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: npm install -g battlestack@latest
+
+      # battlestack 1.6 and older refuse to remove nuxt4:storage.
+      - name: Check that this battlestack can switch
+        id: cli
+        run: |
+          VERSION=$(battlestack --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          if node -e "const [a, b] = process.argv[1].split('.').map(Number); process.exit(a > 1 || (a === 1 && b >= 7) ? 0 : 1)" "$VERSION"; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::battlestack $VERSION cannot remove nuxt4:storage; the switch job runs from 1.7 on"
+          fi
+
+      - name: Scaffold with nuxt4:storage and upload files to S3
+        if: steps.cli.outputs.supported
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$APP_DIR")"
+          battlestack switch-app nuxt4-fullstack -y --cwd "$(dirname "$APP_DIR")"
+          cd "$APP_DIR"
+          git init -q && git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm scaffold
+          docker compose up -d --wait db rustfs
+          pnpm run db:migrate
+          pnpm run build
+          pnpm run db:seed
+          PORT=3000 node --env-file=.env .output/server/index.mjs > "$RUNNER_TEMP/server-s3.log" 2>&1 & echo $! > "$RUNNER_TEMP/server.pid"
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors "$TEST_BASE_URL/api/health" > /dev/null || { cat "$RUNNER_TEMP/server-s3.log"; exit 1; }
+          cp "$GITHUB_WORKSPACE/ci/switch/switch-seed.test.ts" test/e2e/api/
+          pnpm vitest run test/e2e/api/switch-seed.test.ts
+          rm test/e2e/api/switch-seed.test.ts
+          kill "$(cat "$RUNNER_TEMP/server.pid")"
+          # The first vitest run writes .nuxtrc.
+          git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm "after the first test run"
+
+      - name: battlestack remove nuxt4:storage, add nuxt4:azure-storage
+        if: steps.cli.outputs.supported
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          battlestack pull < /dev/null
+          battlestack remove nuxt4:storage < /dev/null
+          if [ -e server/utils/storage.ts ]; then echo "::error::the S3 storage util is still there"; exit 1; fi
+          battlestack add nuxt4:azure-storage < /dev/null
+          git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm switch
+          pnpm run db:generate | tee "$RUNNER_TEMP/generate.log"
+          grep -q 'No schema changes' "$RUNNER_TEMP/generate.log" || { echo "::error::the switch changed the schema"; exit 1; }
+          battlestack pull < /dev/null
+          if [ -n "$(git status --porcelain)" ]; then echo "::error::pull changed files after the switch"; git status --porcelain; exit 1; fi
+          pnpm exec nuxi prepare
+          pnpm run lint
+          pnpm run typecheck
+
+      - name: Copy the files with rclone and update the database
+        if: steps.cli.outputs.supported
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          docker compose up -d --wait azurite
+          set -a; . ./.env; set +a
+          # Azurite's documented development account and key.
+          rc() {
+            docker run --rm --network host \
+              -e RCLONE_CONFIG_S3SRC_TYPE=s3 -e RCLONE_CONFIG_S3SRC_PROVIDER=Other \
+              -e RCLONE_CONFIG_S3SRC_ENDPOINT="http://127.0.0.1:$S3_API_PORT" -e RCLONE_CONFIG_S3SRC_REGION="$NUXT_S3_REGION" \
+              -e RCLONE_CONFIG_S3SRC_FORCE_PATH_STYLE=true \
+              -e RCLONE_CONFIG_S3SRC_ACCESS_KEY_ID="$NUXT_S3_ACCESS_KEY_ID" -e RCLONE_CONFIG_S3SRC_SECRET_ACCESS_KEY="$NUXT_S3_SECRET_ACCESS_KEY" \
+              -e RCLONE_CONFIG_AZDST_TYPE=azureblob -e RCLONE_CONFIG_AZDST_ACCOUNT=devstoreaccount1 \
+              -e RCLONE_CONFIG_AZDST_KEY='Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==' \
+              -e RCLONE_CONFIG_AZDST_ENDPOINT="http://127.0.0.1:$AZURITE_BLOB_PORT/devstoreaccount1" \
+              "$RCLONE_IMAGE" "$@"
+          }
+          rc copy "s3src:$NUXT_S3_BUCKET" "azdst:$NUXT_AZURE_STORAGE_CONTAINER" --checksum
+          rc check "s3src:$NUXT_S3_BUCKET" "azdst:$NUXT_AZURE_STORAGE_CONTAINER" --one-way --download
+          docker compose exec -T db psql -U postgres -d "${DB_NAME:-app}" -v ON_ERROR_STOP=1 -At > "$RUNNER_TEMP/bad-keys.txt" <<SQL
+          UPDATE files SET bucket = '$NUXT_AZURE_STORAGE_CONTAINER' WHERE bucket = '$NUXT_S3_BUCKET';
+          SELECT key FROM files WHERE key !~ '^[a-z0-9-]{1,32}/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f]{32}(\.[a-z0-9]{1,8})?$'
+          UNION ALL
+          SELECT avatar_key FROM users WHERE avatar_key !~ '^[a-z0-9-]{1,32}/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f]{32}(\.[a-z0-9]{1,8})?$';
+          SQL
+          if grep -v '^UPDATE' "$RUNNER_TEMP/bad-keys.txt" | grep -q .; then echo "::error::keys this plugin refuses:"; cat "$RUNNER_TEMP/bad-keys.txt"; exit 1; fi
+          echo "SWITCH_CONTAINER=$NUXT_AZURE_STORAGE_CONTAINER" >> "$GITHUB_ENV"
+
+      - name: The app serves the copied files from Azurite
+        if: steps.cli.outputs.supported
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          pnpm run build
+          PORT=3000 node --env-file=.env .output/server/index.mjs > "$RUNNER_TEMP/server.log" 2>&1 & echo $! > "$RUNNER_TEMP/server.pid"
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors "$TEST_BASE_URL/api/health" > /dev/null || { cat "$RUNNER_TEMP/server.log"; exit 1; }
+          cp "$GITHUB_WORKSPACE/ci/switch/switch-verify.test.ts" test/e2e/api/
+          pnpm vitest run --reporter=verbose 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tee "$RUNNER_TEMP/test-output.txt"
+          grep -q '✓ .*serves every migrated file and the avatar from Azure' "$RUNNER_TEMP/test-output.txt"
+          if grep -q 'e2e suite skipped' "$RUNNER_TEMP/test-output.txt"; then echo "::error::e2e tests skipped"; exit 1; fi
+          rm test/e2e/api/switch-verify.test.ts
+          kill "$(cat "$RUNNER_TEMP/server.pid")"
+
+      - name: Switch back to nuxt4:storage
+        if: steps.cli.outputs.supported
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm "after the switch" --allow-empty
+          battlestack remove nuxt4:azure-storage < /dev/null
+          battlestack add nuxt4:storage < /dev/null
+          pnpm run db:generate | tee "$RUNNER_TEMP/generate.log"
+          grep -q 'No schema changes' "$RUNNER_TEMP/generate.log" || { echo "::error::switching back changed the schema"; exit 1; }
+          pnpm exec nuxi prepare
+          pnpm run typecheck
+
+      - name: Server logs
+        if: failure()
+        run: cat "$RUNNER_TEMP/server-s3.log" "$RUNNER_TEMP/server.log" 2>/dev/null || true

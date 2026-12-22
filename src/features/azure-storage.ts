@@ -102,6 +102,8 @@ export const azureStorageFeature: Feature = {
     frameworks: ['nuxt4'],
     stage: STAGE.STORAGE,
     requires: ['nuxt4:auth', 'nuxt4:database'],
+    // Same routes, `files` table and `users.avatarKey` as nuxt4:storage (core 1.7+; older cores ignore it).
+    ...({ provides: ['nuxt4:storage'] } as Partial<Feature>),
 
     collectDeps() {
         return { prod: ['@azure/storage-blob', '@azure/identity'] }
