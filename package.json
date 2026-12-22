@@ -1,0 +1,60 @@
+{
+    "name": "@sevenlabnl/battlestack-plugin-azure-storage",
+    "version": "0.1.0",
+    "description": "battlestack plugin: Azure Blob Storage for Nuxt projects. Azurite locally, managed identity and user delegation SAS in Azure. Drop-in alternative to nuxt4:storage.",
+    "license": "MIT",
+    "author": "SevenLab",
+    "homepage": "https://github.com/SevenLabnl/battlestack-plugin-azure-storage#readme",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/SevenLabnl/battlestack-plugin-azure-storage.git"
+    },
+    "bugs": {
+        "url": "https://github.com/SevenLabnl/battlestack-plugin-azure-storage/issues"
+    },
+    "keywords": [
+        "battlestack",
+        "battlestack-plugin",
+        "nuxt",
+        "azure",
+        "azure-blob-storage",
+        "azurite",
+        "managed-identity"
+    ],
+    "type": "module",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": "./dist/index.js"
+    },
+    "files": [
+        "dist",
+        "templates",
+        "CHANGELOG.md"
+    ],
+    "scripts": {
+        "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+        "tsc": "tsc --noEmit",
+        "test": "vitest run",
+        "bump:check": "node scripts/feature-bump-check.mjs",
+        "pack:check": "node scripts/pack-check.mjs",
+        "prepack": "npm run build"
+    },
+    "publishConfig": {
+        "access": "public",
+        "registry": "https://registry.npmjs.org/"
+    },
+    "engines": {
+        "node": ">=24"
+    },
+    "peerDependencies": {
+        "@battlestack/core": "^1.3.0"
+    },
+    "devDependencies": {
+        "@battlestack/core": "^1.6.0",
+        "@types/node": "^24.19.2",
+        "typescript": "^5.9.3",
+        "vitest": "^4.1.12"
+    },
+    "packageManager": "pnpm@12.5.1"
+}

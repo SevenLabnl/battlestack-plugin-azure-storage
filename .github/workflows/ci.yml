@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  # `labeled`/`unlabeled` so the `skip-bump-check` label takes effect without a new push.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bump-check:
+    name: Feature version bump check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Bump check
+        env:
+          BUMP_CHECK_BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
+          SKIP_BUMP_CHECK: ${{ contains(github.event.pull_request.labels.*.name, 'skip-bump-check') && '1' || '' }}
+        run: node scripts/feature-bump-check.mjs
+
+  verify:
+    name: Type-check, test, pack (core ${{ matrix.core }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The peer range floor and the newest release.
+        core: ['1.3.0', 'latest']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Use @battlestack/core ${{ matrix.core }}
+        run: pnpm add -D "@battlestack/core@${{ matrix.core }}"
+      - run: pnpm tsc
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm pack:check
+
+  # Scaffolds a real project with the published battlestack CLI and this checkout as a
+  # plugin, then runs that project's own lint, typecheck and test suite against Azurite.
+  scaffold:
+    name: Scaffold a project and run its gates against Azurite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BATTLESTACK_PLUGINS: ${{ github.workspace }}
+      APP_DIR: ${{ github.workspace }}/../scaffold/ci-app
+      TEST_BASE_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Install the battlestack CLI
+        run: npm install -g battlestack@latest && battlestack --version
+
+      - name: Scaffold with the feature selected at scaffold time
+        run: |
+          mkdir -p "$(dirname "$APP_DIR")"
+          battlestack ci-app nuxt4-fullstack -y --debug \
+            --disable nuxt4:storage --features nuxt4:azure-storage \
+            --cwd "$(dirname "$APP_DIR")"
+
+      - name: Check what the scaffold contains
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          grep -q '"sevenlabnl:nuxt4:azure-storage"' .battlestack/manifest.json
+          if grep -q ':nuxt4:storage"' .battlestack/manifest.json; then echo "::error::nuxt4:storage is still enabled"; exit 1; fi
+          if grep -q '@aws-sdk' package.json; then echo "::error::the S3 SDK is still a dependency"; exit 1; fi
+          grep -q '"@azure/storage-blob"' package.json
+          grep -q '"@azure/identity"' package.json
+          grep -q 'avatarKey' server/database/schema/users.ts
+          grep -q 'docs/battlestack/azure-storage.md' AGENTS.md
+          test -f docker-compose.override.yml
+
+      - name: Lint
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          pnpm exec nuxi prepare
+          pnpm run lint
+
+      - name: Typecheck
+        working-directory: ${{ env.APP_DIR }}
+        run: pnpm run typecheck
+
+      # Postgres and Azurite from the project's own compose files, so the emitted
+      # docker-compose.override.yml and the .env it pairs with are what get tested.
+      - name: Start Postgres and Azurite
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          docker compose up -d --wait db azurite
+          docker compose ps
+
+      - name: Apply the schema
+        working-directory: ${{ env.APP_DIR }}
+        run: pnpm run db:push
+
+      - name: Build and start the app
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          pnpm run build
+          pnpm run db:seed
+          PORT=3000 node --env-file=.env .output/server/index.mjs > server.log 2>&1 &
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors "$TEST_BASE_URL/api/health" || { cat server.log; exit 1; }
+
+      - name: Test
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -o pipefail
+          pnpm vitest run --reporter=verbose 2>&1 | tee test-output.txt
+          if grep -q 'e2e suite skipped' test-output.txt; then
+            echo "::error::e2e tests skipped; the app was not reachable at $TEST_BASE_URL"
+            exit 1
+          fi
+          grep -q '✓ .*round trip: upload, register, SAS download, delete' test-output.txt \
+            || { echo "::error::the storage round trip did not pass"; exit 1; }
+
+      - name: Server log
+        if: failure()
+        working-directory: ${{ env.APP_DIR }}
+        run: cat server.log || true
+
+  # The other way in: an existing project adds the feature afterwards.
+  add-to-existing:
+    name: Add the feature to an existing project
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BATTLESTACK_PLUGINS: ${{ github.workspace }}
+      APP_DIR: ${{ github.workspace }}/../scaffold/add-app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: npm install -g battlestack@latest
+
+      - name: Scaffold without object storage
+        run: |
+          mkdir -p "$(dirname "$APP_DIR")"
+          battlestack add-app nuxt4-fullstack -y --disable nuxt4:storage --cwd "$(dirname "$APP_DIR")"
+
+      - name: battlestack add, then pull is a no-op
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          battlestack add nuxt4:azure-storage
+          test -f server/utils/azure-storage.ts
+          grep -q '"@azure/storage-blob"' package.json
+          grep -q 'avatarKey' server/database/schema/users.ts
+          # A scaffold is not a git repository; one is made here only to detect what pull changes.
+          git init -q && git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm "add azure storage"
+          battlestack pull < /dev/null | tee pull.log
+          grep -q 'Object storage (Azure Blob Storage) (.*up to date)' pull.log
+          CHANGED=$(git status --porcelain | grep -v ' pull.log$' || true)
+          if [ -n "$CHANGED" ]; then echo "::error::pull changed files right after add:"; echo "$CHANGED"; exit 1; fi
+
+      # The feature edits users.ts, which nuxt4:database owns. An older recorded database
+      # version makes pull rewrite that file; it must merge, not stage it for a manual merge.
+      - name: pull merges users.ts after a database update
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs = require('node:fs'), p = '.battlestack/manifest.json', m = JSON.parse(fs.readFileSync(p, 'utf8'))
+            m.features.find((f) => f.id.endsWith(':nuxt4:database')).version = '0.0.1'
+            fs.writeFileSync(p, JSON.stringify(m, null, 2))"
+          git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm "older database"
+          battlestack pull < /dev/null | tee pull-db.log
+          grep -q 'nuxt4:database: .*1 merged' pull-db.log
+          if grep -q 'staged' pull-db.log; then echo "::error::pull staged a file for a manual merge"; exit 1; fi
+          grep -q 'avatarKey' server/database/schema/users.ts
+
+      - name: Refuses next to nuxt4:storage
+        run: |
+          battlestack s3-app nuxt4-fullstack -y --skip-install --cwd "$(dirname "$APP_DIR")"
+          cd "$(dirname "$APP_DIR")/s3-app"
+          if battlestack add nuxt4:azure-storage > add.log 2>&1; then
+            cat add.log; echo "::error::add succeeded next to nuxt4:storage"; exit 1
+          fi
+          grep -q 'cannot be installed next to nuxt4:storage' add.log || { cat add.log; exit 1; }

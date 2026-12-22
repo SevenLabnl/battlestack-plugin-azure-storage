@@ -1,0 +1,144 @@
+name: Release
+
+# Pushing a `v<version>` tag publishes it to npm; see "Releasing" in the README.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Gate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      dist_tag: ${{ steps.plan.outputs.dist_tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Plan the release
+        id: plan
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          NAME=$(node -p "require('./package.json').name")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG does not match package.json version $VERSION"
+            exit 1
+          fi
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG points at a commit that is not on main"
+            exit 1
+          fi
+          if ! grep -q "^## v$VERSION\b" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## v$VERSION' section"
+            exit 1
+          fi
+          # Fail closed: only a clean E404 means "not published yet".
+          if OUT=$(npm view "$NAME@$VERSION" version 2>&1); then
+            echo "::error::$NAME@$VERSION is already on npm"
+            exit 1
+          elif ! printf '%s' "$OUT" | grep -q E404; then
+            echo "::error::npm view failed: $OUT"
+            exit 1
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            PREID="${VERSION#*-}"
+            DIST_TAG="${PREID%%.*}"
+            PRERELEASE=true
+            if [[ ! "$DIST_TAG" =~ ^[a-z][a-z0-9-]*$ ]]; then
+              echo "::error::prerelease id '$DIST_TAG' is not a usable npm dist-tag; use e.g. 1.2.0-next.0"
+              exit 1
+            fi
+          else
+            DIST_TAG=latest
+            PRERELEASE=false
+          fi
+          {
+            echo "version=$VERSION"
+            echo "dist_tag=$DIST_TAG"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release plan"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| package | \`$NAME\` |"
+            echo "| version | \`$VERSION\` |"
+            echo "| npm dist-tag | \`$DIST_TAG\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tsc
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm pack:check
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      # No `registry-url`: it writes an .npmrc that requires NODE_AUTH_TOKEN, which
+      # trusted publishing never sets.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # Trusted publishing needs npm >= 11.5.1.
+      - name: Check the npm CLI
+        run: |
+          npm --version
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$(npm --version)" \
+            || npm install -g npm@11
+
+      - name: Publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "::warning::publishing with NPM_TOKEN; switch to trusted publishing and delete the secret afterwards"
+            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$RUNNER_TEMP/.npmrc"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc"
+          fi
+          npm publish --access public --provenance --tag "$DIST_TAG"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          awk -v v="## v$VERSION" '$0 ~ "^"v"( |$)" {f=1; next} /^## / && f {exit} f' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          FLAGS=(--verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = true ]; then FLAGS+=(--prerelease --latest=false); fi
+          gh release create "v$VERSION" "${FLAGS[@]}"
